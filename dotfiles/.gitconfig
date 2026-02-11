@@ -1,0 +1,79 @@
+# Kousei Git Config
+# -----------------
+# Edit [user] section with your details!
+
+[user]
+    name = Your Name
+    email = you@example.com
+
+[init]
+    defaultBranch = main
+
+[core]
+    editor = vim
+    autocrlf = input
+    whitespace = fix
+    pager = less -R
+
+[pull]
+    rebase = true
+
+[push]
+    default = current
+    autoSetupRemote = true
+
+[fetch]
+    prune = true
+
+[rebase]
+    autoStash = true
+
+[merge]
+    conflictstyle = diff3
+
+[diff]
+    colorMoved = default
+
+[color]
+    ui = auto
+
+[alias]
+    # Status
+    s = status -s
+    st = status
+
+    # Commits
+    cm = commit -m
+    ca = commit --amend
+    can = commit --amend --no-edit
+
+    # Branches
+    co = checkout
+    cob = checkout -b
+    br = branch -v
+    bra = branch -va
+
+    # Logs
+    lg = log --oneline --graph -20
+    lga = log --oneline --graph --all -30
+    last = log -1 HEAD --stat
+
+    # Diffs
+    d = diff
+    ds = diff --staged
+    dc = diff --cached
+
+    # Stash
+    sl = stash list
+    sp = stash pop
+    ss = stash save
+
+    # Undo
+    undo = reset --soft HEAD~1
+    unstage = reset HEAD --
+
+    # Cleanup
+    cleanup = !git branch --merged | grep -v '\\*\\|main\\|master' | xargs -n 1 git branch -d
+
+[credential]
+    helper = cache --timeout=3600

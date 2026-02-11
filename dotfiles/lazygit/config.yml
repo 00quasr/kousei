@@ -1,0 +1,35 @@
+# Kousei lazygit config
+
+gui:
+  showRandomTip: false
+  showCommandLog: false
+  nerdFontsVersion: "3"
+  border: rounded
+  theme:
+    activeBorderColor:
+      - "#89b4fa"
+      - bold
+    inactiveBorderColor:
+      - "#45475a"
+    selectedLineBgColor:
+      - "#313244"
+
+git:
+  paging:
+    colorArg: always
+    pager: delta --dark --paging=never
+  autoFetch: true
+  autoRefresh: true
+  branchLogCmd: "git log --graph --color=always --oneline {{branchName}} --"
+  allBranchesLogCmd: "git log --graph --color=always --oneline --all"
+
+os:
+  editPreset: "vim"
+
+keybinding:
+  universal:
+    quit: "q"
+    quit-alt1: "<c-c>"
+
+confirmOnQuit: false
+quitOnTopLevelReturn: true
