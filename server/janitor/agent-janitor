@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# agent-janitor – daily health check and safe cleanup
+#
+#   sudo agent-janitor            dry run: report only, change nothing
+#   sudo agent-janitor --apply    also clean up (what the daily timer runs)
+#
+# Never touches: running Claude sessions and everything they started, processes whose parent
+# is still alive (e.g. a dev server in an open herdr pane), running containers, busy processes.
+# Cleans: leftovers of Claude sessions that have exited, orphaned idle dev processes,
+# stopped containers and dangling images, stale git worktree entries.
+set -uo pipefail
+[[ $EUID -eq 0 ]] || { echo "Run with sudo."; exit 1; }
+
+APPLY=0; [[ ${1:-} == --apply ]] && APPLY=1
+
+# Defaults, override in /etc/agent-janitor.conf
+MAX_AGE_HOURS=12     # orphans must be at least this old
+IDLE_CPU_TICKS=5     # max CPU time (1/100 s) during a 10 s sample to count as idle
+PATTERN='node|next-server|chrome|chromium|vite|esbuild|playwright|tsx|jest|vitest|webpack|turbo'
+PRUNE_CONTAINERS=yes # remove stopped containers and dangling images (never running ones)
+NTFY_TOPIC=""        # optional: push the summary to ntfy.sh/<topic>
+[[ -f /etc/agent-janitor.conf ]] && source /etc/agent-janitor.conf
+
+DEV=dev; DUID=$(id -u "$DEV")
+USER_CG=/sys/fs/cgroup/user.slice/user-$DUID.slice
+AGENTS_CG=$USER_CG/user@$DUID.service/agents.slice
+STATE=/var/lib/agent-janitor; mkdir -p "$STATE"
+LOGDIR=/var/log/agent-janitor; mkdir -p "$LOGDIR"
+find "$LOGDIR" -name '*.log' -mtime +30 -delete
+exec > >(tee -a "$LOGDIR/$(date +%F).log") 2>&1
+
+WARN=(); CLEANED=0
+warn()  { WARN+=("$1"); echo "  ⚠ $1"; }
+ok()    { echo "  ✓ $1"; }
+run()   { if (( APPLY )); then "$@"; else echo "  [dry-run] $*"; fi; }
+asdev() { runuser -u "$DEV" -- env XDG_RUNTIME_DIR=/run/user/$DUID HOME=/home/$DEV "$@"; }
+cpu_ticks() { sed 's/.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $12 + $13}' || echo 0; }
+
+terminate() {  # SIGTERM, then SIGKILL after 10 s for anything still alive
+  (( $# )) || return 0
+  if (( ! APPLY )); then echo "  [dry-run] would stop PIDs: $*"; return 0; fi
+  kill -TERM "$@" 2>/dev/null; sleep 10
+  for p in "$@"; do kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null; done
+  CLEANED=$(( CLEANED + $# ))
+}
+
+echo "agent janitor · $(date '+%F %T') · $( (( APPLY )) && echo apply || echo dry-run )"
+
+# --- 1. Agent sessions --------------------------------------------------------------
+echo; echo "== Agent sessions"
+alive_cgs=()
+found=0
+for scope in "$AGENTS_CG"/agent-*.scope; do
+  [[ -d $scope ]] || continue
+  found=1; name=${scope##*/}
+  mapfile -t pids < "$scope/cgroup.procs"
+  has_claude=0
+  for p in "${pids[@]}"; do [[ $(cat "/proc/$p/comm" 2>/dev/null) == claude ]] && { has_claude=1; break; }; done
+  if (( has_claude )); then
+    ok "$name running (${#pids[@]} processes), untouched"
+    alive_cgs+=("${scope#/sys/fs/cgroup}")
+  else
+    echo "  ✗ $name: Claude has exited, ${#pids[@]} leftover processes"
+    terminate "${pids[@]}"
+  fi
+done
+(( found )) || ok "no agent sessions"
+
+# --- 2. Orphaned dev processes ---------------------------------------------------------
+echo; echo "== Orphaned dev processes (parent gone, older than ${MAX_AGE_HOURS}h, idle)"
+usersd=$(pgrep -u "$DEV" -x systemd | head -1)
+declare -A t0; cands=()
+while read -r pid ppid etimes cmd; do
+  [[ $ppid == 1 || $ppid == "$usersd" ]] || continue
+  (( etimes >= MAX_AGE_HOURS * 3600 )) || continue
+  [[ $cmd =~ $PATTERN ]] || continue
+  cg=$(cut -d: -f3 "/proc/$pid/cgroup" 2>/dev/null)
+  skip=0; for a in "${alive_cgs[@]}"; do [[ $cg == "$a"* ]] && skip=1; done
+  (( skip )) && continue
+  cands+=("$pid"); t0[$pid]=$(cpu_ticks "$pid")
+done < <(ps -u "$DEV" -o pid=,ppid=,etimes=,args=)
+
+idle=()
+if (( ${#cands[@]} )); then
+  sleep 10
+  for p in "${cands[@]}"; do
+    [[ -d /proc/$p ]] || continue
+    if (( $(cpu_ticks "$p") - ${t0[$p]} <= IDLE_CPU_TICKS )); then
+      idle+=("$p"); echo "  ✗ $p idle for $(ps -o etime= -p "$p" | tr -d ' '): $(ps -o args= -p "$p" | cut -c1-90)"
+    else
+      ok "$p busy, kept: $(ps -o args= -p "$p" | cut -c1-80)"
+    fi
+  done
+fi
+(( ${#idle[@]} )) || ok "none found"
+terminate "${idle[@]}"
+
+# --- 3. Containers -----------------------------------------------------------------------
+echo; echo "== Containers (running ones are never touched)"
+if command -v podman >/dev/null; then
+  ok "podman (dev): $(asdev podman ps -q 2>/dev/null | wc -l) running"
+  [[ $PRUNE_CONTAINERS == yes ]] && run asdev podman system prune -f
+fi
+if asdev systemctl --user is-active -q docker 2>/dev/null; then
+  RD="env DOCKER_HOST=unix:///run/user/$DUID/docker.sock docker"
+  ok "rootless docker (dev): $(asdev $RD ps -q 2>/dev/null | wc -l) running"
+  [[ $PRUNE_CONTAINERS == yes ]] && run asdev $RD system prune -f
+fi
+if command -v docker >/dev/null && systemctl is-active -q docker; then
+  warn "root Docker daemon is running (should be off; dev uses rootless Docker)"
+  ok "docker: $(docker ps -q | wc -l) running"
+  [[ $PRUNE_CONTAINERS == yes ]] && run docker system prune -f
+fi
+
+# --- 4. Git worktrees ----------------------------------------------------------------------
+echo; echo "== Git worktrees"
+for gitdir in /home/$DEV/code/*/.git /home/$DEV/Documents/*/.git; do
+  [[ -d $gitdir ]] || continue   # main clones only; worktrees have a .git file
+  repo=${gitdir%/.git}
+  run asdev git -C "$repo" worktree prune
+  echo "  · ${repo##*/}: $(asdev git -C "$repo" worktree list 2>/dev/null | wc -l) worktree(s)"
+done
+
+# --- 5. Health -----------------------------------------------------------------------------
+echo; echo "== Health"
+use=$(df --output=pcent / | tail -1 | tr -dc 0-9)
+(( use > 85 )) && warn "system disk ${use}% full" || ok "system disk ${use}% used"
+if mountpoint -q /srv/timemachine; then
+  use=$(df --output=pcent /srv/timemachine | tail -1 | tr -dc 0-9); ok "backup disk ${use}% used"
+  [[ -n $(find /srv/timemachine -mindepth 2 -newermt '-2 days' -print -quit 2>/dev/null) ]] \
+    && ok "Time Machine backup within the last 2 days" || warn "no Time Machine backup for 2+ days"
+fi
+
+avail=$(awk '/MemAvailable/ {printf "%d", $2 / 1048576}' /proc/meminfo)
+(( avail < 8 )) && warn "only ${avail} GB RAM available" || ok "RAM available: ${avail} GB"
+swap=$(awk '/SwapTotal/ {t=$2} /SwapFree/ {f=$2} END {printf "%.1f", (t - f) / 1048576}' /proc/meminfo)
+awk -v s="$swap" 'BEGIN {exit !(s > 4)}' && warn "swap use ${swap} GB" || ok "swap use ${swap} GB"
+
+load15=$(cut -d' ' -f3 /proc/loadavg)
+awk -v l="$load15" -v n="$(nproc)" 'BEGIN {exit !(l > n)}' && warn "15-min load ${load15} above $(nproc) threads" || ok "15-min load ${load15}"
+temp=$(( $(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -n | tail -1) / 1000 ))
+(( temp > 85 )) && warn "CPU temperature ${temp} °C" || ok "CPU temperature ${temp} °C"
+
+if [[ -r $USER_CG/cpu.stat ]]; then
+  thr=$(awk '/^nr_throttled/ {print $2}' "$USER_CG/cpu.stat")
+  prev=$(cat "$STATE/throttled" 2>/dev/null || echo "$thr"); echo "$thr" > "$STATE/throttled"
+  ok "agents hit their CPU cap $(( thr - prev )) times since the last run"
+fi
+
+failed=$(systemctl --failed --no-legend | awk '{print $2}' | xargs)
+[[ -n $failed ]] && warn "failed system services: $failed" || ok "no failed system services"
+ufailed=$(asdev systemctl --user --failed --no-legend 2>/dev/null | awk '{print $2}' | xargs)
+[[ -n $ufailed ]] && warn "failed dev services: $ufailed"
+
+[[ -f /run/reboot-required ]] && warn "reboot required to finish updates" || ok "no reboot required"
+ts=$(tailscale status --json 2>/dev/null | jq -r .BackendState 2>/dev/null)
+[[ $ts == Running ]] && ok "Tailscale running" || warn "Tailscale state: ${ts:-unknown}"
+
+bad=$(id -nG "$DEV" | tr ' ' '\n' | grep -xE 'sudo|docker|adm' | xargs)
+[[ -n $bad ]] && warn "dev is in privileged group(s): $bad" || ok "dev has no privileged groups"
+
+if command -v smartctl >/dev/null; then
+  for d in $(lsblk -dno NAME,TYPE | awk '$2 == "disk" {print $1}'); do
+    smartctl -H "/dev/$d" 2>/dev/null | grep -qiE 'PASSED|OK$' && ok "disk $d healthy" || warn "disk $d SMART check not passed"
+  done
+fi
+
+# --- Summary -------------------------------------------------------------------------------
+summary="$(hostname): ${#WARN[@]} warning(s), $CLEANED process(es) cleaned up"
+echo; echo "$summary"; for w in "${WARN[@]}"; do echo "  - $w"; done
+if [[ -n $NTFY_TOPIC ]]; then
+  printf '%s\n' "$summary" "${WARN[@]}" | curl -fsS -H "Title: agent janitor" --data-binary @- \
+    "https://ntfy.sh/$NTFY_TOPIC" >/dev/null || true
+fi

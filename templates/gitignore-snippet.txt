@@ -1,0 +1,5 @@
+# Never commit unencrypted secrets
+.env
+.env.local
+.env.production
+# allowed: .env.test (test values only), secrets.enc.env (encrypted)

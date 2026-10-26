@@ -1,0 +1,8 @@
+[Unit]
+Description=Remove rebuildable build output from idle Claude scratchpads in /tmp; alert on /tmp, swap and RAM
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=%h/bin/claude-scratch-gc.sh

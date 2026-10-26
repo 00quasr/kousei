@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# ~/bin/claude – starts the real Claude Code in its own cgroup (max 14 GB RAM, 4 CPU threads).
+# Works for you, herdr and any orchestrator, because it sits first in PATH.
+REAL="$HOME/.local/bin/claude"
+if [[ -z "${AGENT_SCOPE:-}" ]] && systemctl --user show-environment >/dev/null 2>&1; then
+  name=$(basename "$PWD" | tr -c 'A-Za-z0-9_\n' '-')
+  export AGENT_SCOPE=1
+  exec systemd-run --user --scope --quiet --slice=agents.slice --unit="agent-${name}-$$" \
+    -p MemoryHigh=10G -p MemoryMax=14G -p CPUQuota=400% -p TasksMax=2048 "$REAL" "$@"
+fi
+exec "$REAL" "$@"

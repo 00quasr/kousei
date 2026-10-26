@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly Claude scratchpad cleanup and server alert
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

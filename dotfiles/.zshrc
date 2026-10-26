@@ -87,19 +87,16 @@ alias prs='gh pr list'
 alias issues='gh issue list'
 
 # Tools
-alias lg='lazygit'
-alias t='tmux attach 2>/dev/null || tmux new'
-alias z='zellij attach 2>/dev/null || zellij'
 alias cc='claude'
 
-# Ralphy
-alias rp='ralphy --prd PRD.md'
-alias rps='ralphy --sonnet --prd PRD.md'
-alias rp1='ralphy --sequential --auto-pr --prd PRD.md'
+# Agent server (ssh hosts from setup/mac.sh)
+alias srv='ssh laptop'
+alias srvadmin='ssh laptop-admin'
+alias srvmon='ssh -t laptop-admin btop'
 
 # System
 alias sys='echo "Disk:" && df -h / | tail -1 && echo "Memory:" && free -h 2>/dev/null || vm_stat | head -5'
-alias procs='ps aux | grep -E "(claude|ralphy)" | grep -v grep'
+alias procs='ps aux | grep -E "claude|herdr" | grep -v grep'
 alias ports='lsof -i -P -n | grep LISTEN'
 
 # Safety
@@ -127,6 +124,7 @@ export PATH="$HOME/bin:$PATH"
 export EDITOR='vim'
 export VISUAL='vim'
 export LANG='en_US.UTF-8'
+export SOPS_AGE_KEY_FILE=~/.config/sops/age/keys.txt
 
 # fzf
 if command -v fzf &> /dev/null; then

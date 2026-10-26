@@ -1,128 +1,117 @@
 # kousei
 
-Personal dev config. Shell tools, dotfiles, Claude Code settings.
+Personal dev setup: an always-on Ubuntu server that runs the coding agents, and a MacBook as thin client.
+Both are joined by Tailscale; the server takes no traffic from anywhere else.
 
-## Quick Start
+```
+MacBook (zsh, herdr, sops/age)  ──tailscale──▶  server
+                                                 ├─ admin user: sudo, updates, firewall
+                                                 └─ dev user: no sudo, no docker group
+                                                    ├─ Claude Code, each session in its own cgroup (14 GB, 4 threads)
+                                                    ├─ herdr panes, rootless Docker, git worktrees
+                                                    └─ whole user capped at 54 GB / 7 threads
+```
+
+## Before you start (browser)
+
+- Tailscale account. After the server joins: Disable key expiry for it in the admin console.
+- GitHub fine-grained token for the agent repos only: Contents and Pull requests (read and write), 90 days.
+- In every agent repo protect `main`: pull request required, no force push.
+
+## Setup
 
 ```bash
-git clone git@github.com:YOUR_USER/kousei.git ~/kousei
-cd ~/kousei
-chmod +x setup/*.sh scripts/*.sh
+# 1. MacBook
+git clone https://github.com/00quasr/kousei ~/kousei
+zsh ~/kousei/setup/mac.sh <admin-user> <server-hostname>
+# install Tailscale from the App Store and log in
 
-# Install everything (zsh, p10k, tools)
-./setup/install.sh
+# 2. Server, at its keyboard: sudo apt install -y openssh-server; note the LAN IP (hostname -I)
 
-# Link dotfiles
-./setup/dotfiles.sh
+# 3. MacBook → server over the LAN
+ssh-copy-id <admin-user>@<lan-ip>
+scp -r ~/kousei <admin-user>@<lan-ip>:~
+ssh -t <admin-user>@<lan-ip> 'sudo bash ~/kousei/setup/server-admin.sh base'
 
-# Install Claude skills
-./setup/skills.sh
+# 4. Lock it down, now over Tailscale
+ssh laptop-admin
+sudo bash ~/kousei/setup/server-admin.sh harden
+# keep this window open; in a NEW terminal test: ssh laptop, ssh laptop-admin. Both work? Continue:
+infocmp -x xterm-ghostty | ssh laptop-admin -- tic -x -    # on the Mac, only if you use Ghostty
+ssh -t laptop-admin 'sudo bash ~/kousei/setup/server-admin.sh extras && sudo reboot'
 
-# Auth
-gh auth login
-claude auth login
+# 5. Dev environment
+ssh laptop
+bash ~/kousei/setup/server-dev.sh
+
+# 6. herdr from the Mac
+herdr machine add laptop
 ```
 
-## What's Installed
+`laptop` (dev user) and `laptop-admin` (admin user) are the SSH shortcuts `mac.sh` writes.
 
-**System:** git, curl, wget, jq, htop, tmux, fzf, ripgrep, fd
+## What each script does
 
-**Shell:** zsh + powerlevel10k (with Meslo Nerd Font)
+| Script | Runs as | Does |
+| --- | --- | --- |
+| `setup/mac.sh` | you, on the Mac | herdr, sops, age; SSH key and shortcuts; age key; zsh + powerlevel10k linked from `dotfiles/` |
+| `setup/server-admin.sh base` | admin, sudo | packages, never sleeps, battery limit 80 %, security updates, earlyoom, Tailscale, user `dev` |
+| `setup/server-admin.sh harden` | admin, sudo | SSH keys only and only admin + dev; firewall allows incoming only on `tailscale0` |
+| `setup/server-admin.sh extras` | admin, sudo | caps for the dev user, AppArmor fix for the Claude sandbox, rootless Docker pieces, boot and swap tuning |
+| `setup/server-dev.sh` | dev | PATH, Node 22 + pnpm, uv, Claude Code + cgroup wrapper, settings, plugins, MCP servers, herdr + skills, rootless Docker, scratchpad cleanup, git + gh |
+| `server/janitor/install.sh` | admin, sudo | daily 05:30 health check; stops leftovers of exited Claude sessions and idle orphaned dev servers, prunes stopped containers. `sudo agent-janitor` alone is a dry run |
+| `server/timemachine.sh /dev/sdX` | admin, sudo | erases that disk and serves it as a Time Machine target over Samba (Tailscale only) |
+| `server/display-idle.sh` | admin, sudo | laptop as server: backlight off after 5 min, on at a touchpad touch |
 
-**Tools:** zellij, lazygit, gh
+## Claude Code
 
-**Node:** claude-code, ralphy-cli
+| File | Goes to | What |
+| --- | --- | --- |
+| `claude/settings.json` | merged into `~/.claude/settings.json` | Opus at xhigh effort, plugins [ECC](https://github.com/affaan-m/ECC) and [ponytail](https://github.com/DietrichGebert/ponytail), deny rules for `.env`, `secrets/`, `~/.ssh`, sops keys; 365 days of transcripts; no commit attribution |
+| `claude/CLAUDE.md` | `~/.claude/CLAUDE.md` (if missing) | global rules, each learned from a real mistake |
+| `claude/project-CLAUDE.md` | a repo's `CLAUDE.md` | rules for agents in that repo: own worktree, tests with 2 workers, PR when done, no secrets |
+| `bin/claude` | `~/bin/claude` | wrapper: every session runs in its own systemd scope in `agents.slice` (10 GB soft, 14 GB hard, 4 threads) |
+| `bin/claude-scratch-gc.sh` + `systemd/` | `~/bin`, user timer | hourly: removes `node_modules`, `.next` and test output from idle Claude scratchpads in `/tmp`; logs an alert when `/tmp`, swap or RAM run low |
 
-**MCP Servers:** context7, 21st.dev, Neon
+MCP servers (user scope): `context7` (library docs) and `playwright` (headless Chromium).
+Skills: `herdr` and `find-skills` through `npx skills`.
+Shortcuts on the server: `cc` = `claude`, `ccd` = `claude --dangerously-skip-permissions`.
 
-## Structure
+The sandbox block is in place but `enabled: false`: agents are contained by the dev user (no sudo, no docker
+group), the cgroup caps and the firewall instead. Set `enabled: true` to turn it on; `extras` already allows it in AppArmor.
 
-```
-kousei/
-├── setup/
-│   ├── install.sh        # Full install (cross-platform)
-│   ├── dotfiles.sh       # Symlink dotfiles
-│   └── skills.sh         # Install Claude skills
-├── claude/
-│   ├── CLAUDE.md         # Project template
-│   └── settings.json     # Claude Code config + MCP servers
-├── scripts/
-│   └── overnight.sh      # Ralphy overnight runner
-├── dotfiles/
-│   ├── .zshrc            # Zsh config
-│   ├── .p10k.zsh         # Powerlevel10k theme
-│   ├── .bash_aliases     # Aliases (also sourced by zsh)
-│   ├── .gitconfig        # Git defaults
-│   ├── .tmux.conf        # tmux config
-│   ├── lazygit/
-│   │   └── config.yml
-│   └── zellij/
-│       └── config.kdl
-└── README.md
-```
+## Secrets
 
-## Aliases
-
-| Alias | Command |
-|-------|---------|
-| `t` | tmux attach or new |
-| `z` | zellij attach or new |
-| `lg` | lazygit |
-| `cc` | claude |
-| `rp` | ralphy --prd PRD.md |
-| `rps` | ralphy --sonnet --prd PRD.md |
-| `rp1` | ralphy sequential + auto-PR |
-| `gs` | git status -s |
-| `glog` | git log graph |
-| `prs` | gh pr list |
-| `p` | cd ~/projects |
-| `proj` | fzf project picker |
-| `sys` | disk + memory check |
-| `procs` | show running claude/ralphy |
-
-## CLAUDE.md Template
+Never commit plain `.env` files. Per repo:
 
 ```bash
-# Copy into your project
-cp ~/kousei/claude/CLAUDE.md ~/projects/myapp/CLAUDE.md
+cp ~/kousei/templates/sops.yaml .sops.yaml            # put in your public age key (mac.sh prints it)
+sops -e .env > secrets.enc.env
+cat ~/kousei/templates/gitignore-snippet.txt >> .gitignore
 ```
 
-Edit the `[BRACKETS]` with your project specifics.
+The age private key lives only on the Mac and the server (`~/.config/sops/age/keys.txt`, never in git).
 
-## MCP Server Setup
-
-After running `dotfiles.sh`, edit `~/.claude/settings.json` to add your API keys:
-
-```json
-{
-  "mcpServers": {
-    "magic": {
-      "env": {
-        "TWENTY_FIRST_API_KEY": "your-key-here"
-      }
-    },
-    "Neon": {
-      "env": {
-        "NEON_API_KEY": "your-key-here"
-      }
-    }
-  }
-}
-```
-
-## Overnight Ralphy
+## New project
 
 ```bash
-# Start inside tmux/zellij first
-~/kousei/scripts/overnight.sh ~/projects/myapp PRD.md 50
+ssh laptop
+cd ~/code && gh repo clone <user>/<repo> && cd <repo>
+cp ~/kousei/claude/project-CLAUDE.md CLAUDE.md          # adjust the commands
+git worktree add ../<repo>-feature -b feature/xyz && cd ../<repo>-feature && claude
 ```
 
-## Platform Support
+## Checks
 
-- **macOS:** Uses Homebrew
-- **Linux (Debian/Ubuntu):** Uses apt
-- **Linux (RHEL/Fedora):** Uses dnf
+| Check | Expected |
+| --- | --- |
+| `ssh laptop` over a phone hotspot | works |
+| `ssh dev@<lan-ip>` from another device | refused |
+| `sudo ufw status` | only `tailscale0` allowed |
+| Ask Claude to show `~/.ssh` | blocked |
+| `git push origin main` | rejected by GitHub |
+| Close the MacBook for an hour | agents keep working |
 
 ## Font
 
-Set your terminal font to **MesloLGS NF** for icons to display correctly.
+Set the Mac terminal font to **MesloLGS NF** for the prompt icons.
